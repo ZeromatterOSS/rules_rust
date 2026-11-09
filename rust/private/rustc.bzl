@@ -854,11 +854,11 @@ def _depend_on_metadata(crate_info, depend_on_metadata = None):
     return crate_info.type in ("rlib", "lib")
 
 def _uses_dynamic_cc_runtime(crate_type, dep_info = None, link_std_dylib = False):
-    """Whether a link must use the C++ toolchain's dynamic runtime.
+    """Whether a link should use the C++ toolchain's dynamic runtime.
 
-    A process must contain a single C++ runtime. Rust dylibs, including a
-    dynamically linked libstd, link the dynamic runtime, so every link that
-    loads one must use the dynamic runtime too.
+    Rust dylibs use the dynamic runtime. Sharing it with their consumers avoids
+    embedding a second C++ runtime in the executable. The selection below falls
+    back to static linkage for toolchains without a dynamic runtime.
 
     Args:
         crate_type (str): The crate type being linked.
@@ -889,19 +889,39 @@ def resolve_cc_runtime_linkage(ctx):
     """
     return getattr(ctx.attr, "cc_runtime_linkage", "dynamic")
 
-def get_cc_toolchain_runtime_libs(cc_toolchain, feature_configuration, crate_type, linkage = "dynamic", dep_info = None, link_std_dylib = False):
+def get_cc_toolchain_runtime(cc_toolchain, feature_configuration, crate_type, linkage = "dynamic", dep_info = None, link_std_dylib = False):
+    """Select runtime libraries and their effective linkage.
+
+    Some toolchains (including LLVM on Windows) only provide a static runtime.
+    Preserve that runtime when dynamic linkage is requested but unavailable.
+    Callers must use the effective linkage for flags, rpaths, and runfiles too.
+
+    Args:
+        cc_toolchain: The C++ toolchain, or None.
+        feature_configuration: The toolchain's configured features.
+        crate_type: The type of the crate being linked.
+        linkage: The target's C++ runtime linkage override.
+        dep_info: Rust dependency information for the link.
+        link_std_dylib: Whether libstd is dynamically linked.
+
+    Returns:
+        struct: The selected `libraries` depset and `is_dynamic` boolean.
+    """
     if not cc_toolchain:
-        return depset()
+        return struct(libraries = depset(), is_dynamic = False)
 
     if _uses_dynamic_cc_runtime(crate_type, dep_info, link_std_dylib) and linkage != "static":
-        # For shared libraries we want to link C++ runtime library dynamically
-        # (for example libstdc++.so or libc++.so).
-        return cc_toolchain.dynamic_runtime_lib(feature_configuration = feature_configuration)
+        libraries = cc_toolchain.dynamic_runtime_lib(feature_configuration = feature_configuration)
+        if libraries.to_list():
+            return struct(libraries = libraries, is_dynamic = True)
 
-    # For all other crate types -- and for shared libraries when static linkage
-    # is requested -- we link the C++ runtime library statically (for example
-    # libstdc++.a or libc++.a) so the output carries no external C++ runtime dep.
-    return cc_toolchain.static_runtime_lib(feature_configuration = feature_configuration)
+    return struct(
+        libraries = cc_toolchain.static_runtime_lib(feature_configuration = feature_configuration),
+        is_dynamic = False,
+    )
+
+def get_cc_toolchain_runtime_libs(cc_toolchain, feature_configuration, crate_type, linkage = "dynamic", dep_info = None, link_std_dylib = False):
+    return get_cc_toolchain_runtime(cc_toolchain, feature_configuration, crate_type, linkage, dep_info, link_std_dylib).libraries
 
 def collect_inputs(
         ctx,
@@ -1228,6 +1248,7 @@ def construct_arguments(
         allowed_unstable_rust_features = None,
         link_std_dylib = None,
         runtime_libs = None,
+        cc_runtime_is_dynamic = False,
         linker_plugin_lto = False,
         bin_link_flags = None):
     """Builds an Args object containing common rustc flags
@@ -1308,6 +1329,7 @@ def construct_arguments(
             `--codegen=prefer-dynamic`. If None, use `toolchain._link_std_dylib` or `attr.link_std_dylib`.
         runtime_libs (depset[File], optional): Runtime libraries from the C++ toolchain
             selected for `crate_info.type`.
+        cc_runtime_is_dynamic (bool): Whether `runtime_libs` is a dynamic runtime.
         linker_plugin_lto (bool): Whether to pass `-Clinker-plugin-lto` instead
             of the `//rust/settings:lto` flags.
         bin_link_flags (File, optional): Binary-scoped build-script arguments, selected by `cargo_bin_name`.
@@ -1625,7 +1647,7 @@ def construct_arguments(
                     compilation_mode = compilation_mode,
                     toolchain = toolchain,
                 )
-                rpath_runtime_libs = runtime_libs if _uses_dynamic_cc_runtime(native_link_crate_type, dep_info, link_std_dylib) else None
+                rpath_runtime_libs = runtime_libs if cc_runtime_is_dynamic else None
                 rpaths = _compute_rpaths(
                     toolchain,
                     output_dir,
@@ -1715,7 +1737,7 @@ def construct_arguments(
             include_link_flags = include_link_flags,
             link_libraries_as_link_args = link_libraries_as_link_args,
             runtime_libs = runtime_libs,
-            link_std_dylib = link_std_dylib,
+            cc_runtime_is_dynamic = cc_runtime_is_dynamic,
         )
 
         # On macOS, set the dylib install name to @rpath/<basename> so that
@@ -2242,7 +2264,7 @@ def rustc_compile(
     else:
         link_std_dylib = rust_toolchain._link_std_dylib
 
-    runtime_libs = get_cc_toolchain_runtime_libs(
+    cc_runtime = get_cc_toolchain_runtime(
         cc_toolchain,
         feature_configuration,
         crate_info.type,
@@ -2250,6 +2272,7 @@ def rustc_compile(
         dep_info = dep_info,
         link_std_dylib = link_std_dylib,
     )
+    runtime_libs = cc_runtime.libraries
 
     stamp = is_stamping_enabled(attr)
 
@@ -2396,6 +2419,7 @@ def rustc_compile(
         allowed_unstable_rust_features = allowed_unstable_rust_features,
         link_std_dylib = link_std_dylib,
         runtime_libs = runtime_libs,
+        cc_runtime_is_dynamic = cc_runtime.is_dynamic,
         linker_plugin_lto = distributed_thin_lto,
     )
 
@@ -2429,6 +2453,7 @@ def rustc_compile(
             allowed_unstable_rust_features = allowed_unstable_rust_features,
             link_std_dylib = link_std_dylib,
             runtime_libs = runtime_libs,
+            cc_runtime_is_dynamic = cc_runtime.is_dynamic,
             linker_plugin_lto = distributed_thin_lto,
         )
 
@@ -2589,6 +2614,7 @@ def rustc_compile(
             # execution_requirements = {"supports-path-mapping": ""} if args.supports_path_mapping else None,
         )
 
+    cc_link_dylib_files = []
     cco_args = {}
     if use_cc_common_link:
         # Wrap the main `.o` file into a compilation output suitable for
@@ -2664,9 +2690,51 @@ def rustc_compile(
             additional_linker_outputs.append(dsym_folder)
             variables_extension["dsym_path"] = dsym_folder
 
+        link_feature_configuration = feature_configuration
+        if cc_runtime.is_dynamic:
+            # cc_common.link otherwise adds the static runtime independently of
+            # runtime_libs. Supply our dynamic selection explicitly, while
+            # keeping ordinary dependencies statically linked.
+            _, link_feature_configuration = find_cc_toolchain(
+                ctx,
+                extra_unsupported_features + ["static_link_cpp_runtimes"],
+            )
+            runtime_libraries = []
+            for library in runtime_libs.to_list():
+                # Toolchain runtimes may already be solib symlinks, which
+                # create_library_to_link cannot wrap directly.
+                runtime_file = ctx.actions.declare_file(
+                    crate_info.output.basename + ".cc_runtime/" + library.basename,
+                    sibling = crate_info.output,
+                )
+                ctx.actions.symlink(output = runtime_file, target_file = library)
+                runtime_libraries.append(cc_common.create_library_to_link(
+                    actions = ctx.actions,
+                    cc_toolchain = cc_toolchain,
+                    feature_configuration = link_feature_configuration,
+                    dynamic_library = runtime_file,
+                ))
+            linking_contexts.append(cc_common.create_linking_context(
+                linker_inputs = depset([cc_common.create_linker_input(
+                    owner = ctx.label,
+                    libraries = depset(runtime_libraries),
+                )]),
+            ))
+
+        # Include the exact solib paths used by cc_common.link, including
+        # dynamic libstd. Their original files alone do not match its RPATHs
+        # when the runfiles tree is moved outside the exec root.
+        cc_link_dylib_files = [
+            library.dynamic_library
+            for linking_context in linking_contexts
+            for linker_input in linking_context.linker_inputs.to_list()
+            for library in linker_input.libraries
+            if _is_dylib(library) and library.dynamic_library
+        ]
+
         linking_outputs = cc_common.link(
             actions = ctx.actions,
-            feature_configuration = feature_configuration,
+            feature_configuration = link_feature_configuration,
             cc_toolchain = cc_toolchain,
             linking_contexts = linking_contexts,
             compilation_outputs = compilation_outputs,
@@ -2776,13 +2844,15 @@ def rustc_compile(
                 ctx.actions.symlink(output = symlink, target_file = dylib)
                 outputs.append(symlink)
                 win_dylib_symlinks.append(symlink)
+
         # Tests execute inside runfiles, where the DLLs must also sit beside the executable.
         transitive_runfiles.append(ctx.runfiles(files = win_dylib_symlinks))
 
-    if cc_toolchain and _uses_dynamic_cc_runtime(crate_info.type, dep_info, link_std_dylib):
+    if cc_runtime.is_dynamic:
         transitive_runfiles.append(ctx.runfiles(
             transitive_files = runtime_libs,
         ))
+    transitive_runfiles.append(ctx.runfiles(files = cc_link_dylib_files))
     runfiles = runfiles.merge_all(transitive_runfiles)
 
     executable = crate_info.output if crate_info.type == "bin" or crate_info.is_test else None
@@ -3928,7 +3998,7 @@ def _add_native_link_flags(
         include_link_flags = True,
         link_libraries_as_link_args = False,
         runtime_libs = None,
-        link_std_dylib = False):
+        cc_runtime_is_dynamic = False):
     """Adds linker flags for all dependencies of the current target.
 
     Args:
@@ -3947,6 +4017,7 @@ def _add_native_link_flags(
             rustc's `-lstatic`/`-ldylib` forms.
         runtime_libs (depset[File], optional): Runtime libraries from the C++ toolchain
             selected for `crate_type`.
+        cc_runtime_is_dynamic (bool): Whether `runtime_libs` is a dynamic runtime.
     """
     if crate_type in ["lib", "rlib"]:
         return
@@ -4012,7 +4083,7 @@ def _add_native_link_flags(
         if runtime_libs == None:
             fail("runtime_libs must be provided when linking {}".format(crate_type))
 
-        if _uses_dynamic_cc_runtime(crate_type, dep_info, link_std_dylib):
+        if cc_runtime_is_dynamic:
             args.add_all(
                 runtime_libs,
                 map_each = _get_dirname,
