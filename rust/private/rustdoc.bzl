@@ -17,7 +17,7 @@
 load("@rules_cc//cc:find_cc_toolchain.bzl", "use_cc_toolchain")
 load("//rust/private:common.bzl", "rust_common")
 load("//rust/private:providers.bzl", "LintsInfo")
-load("//rust/private:rustc.bzl", "collect_deps", "collect_inputs", "construct_arguments", "get_cc_toolchain_runtime")
+load("//rust/private:rustc.bzl", "collect_deps", "collect_inputs", "construct_arguments", "get_cc_toolchain_runtime", "resolve_cc_runtime_linkage")
 load("//rust/private:rustdoc_toolchain.bzl", "find_rustdoc")
 load(
     "//rust/private:utils.bzl",
@@ -125,7 +125,7 @@ def rustdoc_compile_action(
         cc_toolchain,
         feature_configuration,
         "bin" if is_test and crate_info.type in ["lib", "rlib"] else crate_info.type,
-        dep_info = dep_info,
+        linkage = resolve_cc_runtime_linkage(ctx),
         link_std_dylib = toolchain._link_std_dylib or getattr(ctx.attr, "link_std_dylib", False),
     )
     runtime_libs = cc_runtime.libraries
