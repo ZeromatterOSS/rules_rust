@@ -1220,7 +1220,9 @@ def construct_arguments(
         runtime_libs = None,
         cc_runtime_is_dynamic = False,
         linker_plugin_lto = False,
-        bin_link_flags = None):
+        bin_link_flags = None,
+        stable_fission = False,
+        dwo_out_dir = None):
     """Builds an Args object containing common rustc flags
 
     Args:
@@ -1303,6 +1305,8 @@ def construct_arguments(
         linker_plugin_lto (bool): Whether to pass `-Clinker-plugin-lto` instead
             of the `//rust/settings:lto` flags.
         bin_link_flags (File, optional): Binary-scoped build-script arguments, selected by `cargo_bin_name`.
+        stable_fission (bool): Use matching split-DWARF flags for the full and metadata actions.
+        dwo_out_dir (File, optional): Full-action output directory for loose DWARF files.
 
     Returns:
         tuple: A tuple of the following items
@@ -1504,7 +1508,9 @@ def construct_arguments(
         rustc_flags.add(output_hash, format = "--codegen=metadata=-%s")
         rustc_flags.add(output_hash, format = "--codegen=extra-filename=-%s")
 
-    if output_dir:
+    if dwo_out_dir:
+        rustc_flags.add_all([dwo_out_dir], format_each = "--out-dir=%s", expand_directories = False)
+    elif output_dir:
         # Emit `--out-dir=<place-to-put-outputs>`. Semantics depend on whether
         # `crate_info.output` is a file (rustc: rlib/binary) or a directory
         # (rustdoc: HTML tree):
@@ -1550,7 +1556,7 @@ def construct_arguments(
             # -Zno-codegen --emit=link writes lib<name>.rlib by default, which would
             # collide with the full action's output; redirect to the hollow path.
             rustc_flags.add(crate_info.metadata, format = "--emit=link=%s")
-        elif kind == "link" and crate_info.type == "bin":
+        elif kind == "link" and (crate_info.type == "bin" or dwo_out_dir != None):
             rustc_flags.add(crate_info.output, format = "--emit=link=%s")
         elif type(kind) in ["tuple", "list"] and len(kind) == 2:
             # 'kind' is a (string, File) tuple/list. Passing the File object directly to
@@ -1902,6 +1908,14 @@ def construct_arguments(
     all_args = [process_wrapper_flags, rustc_path, rustc_flags]
     if rust_flags_args != None:
         all_args.append(rust_flags_args)
+
+    if stable_fission:
+        # The full and metadata actions must hash the same debug options.
+        # Put these flags after toolchain, target, and caller-supplied flags.
+        fission_flags = rustc_flags if rust_flags_args == None else ctx.actions.args()
+        fission_flags.add_all(["-Csplit-debuginfo=unpacked", "-Cdebuginfo=2", "-Cstrip=none"])
+        if rust_flags_args != None:
+            all_args.append(fission_flags)
 
     # Path mapping must be disabled whenever any input string carries a
     # `$(location ...)` / `$(execpath ...)` macro: location expansion
@@ -2309,28 +2323,28 @@ def rustc_compile(
             "To skip fission for Rust objects and suppress this error, set `--@rules_rust//rust/settings:skip_fission_for_rust`.",
         )
 
-    use_split_debuginfo = False
-    if _should_create_per_object_debug_info(feature_configuration, ctx.fragments.cpp):
-        if rust_toolchain._skip_fission_for_rust:
-            use_split_debuginfo = False
-        elif rust_toolchain.channel == "nightly":
-            use_split_debuginfo = True
-        else:
+    dwo_outputs = None
+    stable_fission = False
+    if not rust_toolchain._skip_fission_for_rust and _should_create_per_object_debug_info(feature_configuration, ctx.fragments.cpp):
+        stable_fission = rust_toolchain.channel != "nightly" and rust_toolchain.target_os == "linux"
+        if stable_fission and use_cc_common_link:
+            fail(
+                "{}: Stable Rust fission does not support object-only emission with cc_common.link. ".format(ctx.label) +
+                "Use rustc linking, a nightly toolchain, or --@rules_rust//rust/settings:skip_fission_for_rust.",
+            )
+        if not stable_fission and rust_toolchain.channel != "nightly":
             fail(
                 "Split debug info (fission) was requested, but `-Zsplit-dwarf-out-dir` requires a nightly Rust toolchain " +
                 "(current toolchain channel is \"{}\"). ".format(rust_toolchain.channel) +
                 "To skip fission for Rust objects and suppress this error, set `--@rules_rust//rust/settings:skip_fission_for_rust`.",
             )
-    if use_split_debuginfo:
-        rust_flags = rust_flags + [
-            "--codegen=split-debuginfo=unpacked",
-            "--codegen=debuginfo=full",
-        ]
-        fission_directory = crate_info.name + "_fission"
-        if output_hash:
-            fission_directory = fission_directory + "-" + output_hash
-        dwo_outputs = ctx.actions.declare_directory(fission_directory, sibling = crate_info.output)
-        rust_flags.append(("-Zsplit-dwarf-out-dir=%s", dwo_outputs))
+        dwo_outputs = ctx.actions.declare_directory(crate_info.output.basename + "_fission", sibling = crate_info.output)
+        if not stable_fission:
+            rust_flags = rust_flags + [
+                "--codegen=split-debuginfo=unpacked",
+                "--codegen=debuginfo=full",
+                ("-Zsplit-dwarf-out-dir=%s", dwo_outputs),
+            ]
 
     # Build the env snapshot used to detect a user-managed RUSTC_BOOTSTRAP before
     # any rules_rust-injected values are added. Matches the merge order in the
@@ -2392,6 +2406,8 @@ def rustc_compile(
         runtime_libs = runtime_libs,
         cc_runtime_is_dynamic = cc_runtime.is_dynamic,
         linker_plugin_lto = distributed_thin_lto,
+        stable_fission = stable_fission,
+        dwo_out_dir = dwo_outputs if stable_fission else None,
     )
 
     args_metadata = None
@@ -2426,6 +2442,7 @@ def rustc_compile(
             runtime_libs = runtime_libs,
             cc_runtime_is_dynamic = cc_runtime.is_dynamic,
             linker_plugin_lto = distributed_thin_lto,
+            stable_fission = stable_fission,
         )
 
     env = dict(ctx.configuration.default_shell_env)
@@ -2524,8 +2541,8 @@ def rustc_compile(
         elif dsym_folder:
             action_outputs.append(dsym_folder)
 
-    if use_split_debuginfo:
-        action_outputs.append(dwo_outputs)  # buildifier: disable=uninitialized
+    if dwo_outputs:
+        action_outputs.append(dwo_outputs)
 
     process_wrapper = rust_toolchain.process_wrapper
     if not process_wrapper:
@@ -2599,9 +2616,9 @@ def rustc_compile(
                     output_o: (None, []),
                 },
             )
-    if use_split_debuginfo:
-        cco_args["dwo_objects"] = depset([dwo_outputs])  # buildifier: disable=uninitialized
-        cco_args["pic_dwo_objects"] = depset([dwo_outputs])  # buildifier: disable=uninitialized
+    if dwo_outputs:
+        cco_args["dwo_objects"] = depset([dwo_outputs])
+        cco_args["pic_dwo_objects"] = depset([dwo_outputs])
     compilation_outputs = cc_common.create_compilation_outputs(**cco_args)
     debug_context = cc_helper.merge_cc_debug_contexts(compilation_outputs, [])
     linking_outputs = None

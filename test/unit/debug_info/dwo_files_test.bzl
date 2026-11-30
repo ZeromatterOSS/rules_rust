@@ -6,8 +6,10 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_cc//cc:find_cc_toolchain.bzl", "CC_TOOLCHAIN_ATTRS")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/common:debug_package_info.bzl", "DebugPackageInfo")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//rust:defs.bzl", "rust_binary", "rust_library")
 load("//rust:toolchain.bzl", "rust_stdlib_filegroup", "rust_toolchain")
+load("//test/unit:common.bzl", "assert_argv_contains", "assert_argv_contains_prefix_not")
 
 def _cc_toolchain_supports_strip_files(ctx):
     if cc_common.CcToolchainInfo not in ctx.attr._cc_toolchain:
@@ -106,12 +108,72 @@ def _no_cc_toolchain_fission_error(ctx):
     asserts.expect_failure(env, "requires a configured `cc_toolchain`")
     return analysistest.end(env)
 
+_FISSION_SETTINGS = {
+    "//command_line_option:features": ["per_object_debug_info"],
+    "//command_line_option:fission": ["yes"],
+    str(Label("//rust/settings:pipelined_compilation")): True,
+}
+
 dwo_files_contents_test = analysistest.make(
     _dwo_files_contents,
     attrs = CC_TOOLCHAIN_ATTRS,
-    config_settings = {
-        "//command_line_option:features": ["per_object_debug_info"],
-        "//command_line_option:fission": ["yes"],
+    config_settings = _FISSION_SETTINGS,
+)
+
+def _fission_metadata_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+    actions = analysistest.target_actions(env)
+    full = [a for a in actions if a.mnemonic == "Rustc"][0]
+    metadata = [a for a in actions if a.mnemonic == "RustcMetadata"][0]
+    flags = ["-Csplit-debuginfo=unpacked", "-Cdebuginfo=2", "-Cstrip=none"]
+    asserts.equals(env, flags, full.argv[-len(flags):])
+    asserts.equals(env, flags, metadata.argv[-len(flags):])
+    ordinary_outputs = target[DefaultInfo].files.to_list()
+    for output in ordinary_outputs:
+        asserts.true(env, output in full.outputs.to_list())
+        assert_argv_contains(env, full, "--emit=link=" + output.path)
+    dirs = [f for f in full.outputs.to_list() if f.is_directory]
+    asserts.equals(env, 1, len(dirs))
+    assert_argv_contains(env, full, "--out-dir=" + dirs[0].path)
+    metadata_outputs = metadata.outputs.to_list()
+    asserts.false(env, any([f.is_directory for f in metadata_outputs]))
+    assert_argv_contains_prefix_not(env, metadata, "-Zsplit-dwarf-out-dir=")
+    assert_argv_contains(env, metadata, "--emit=link=" + target[OutputGroupInfo].build_metadata.to_list()[0].path)
+    return analysistest.end(env)
+
+fission_metadata_test = analysistest.make(
+    _fission_metadata_test_impl,
+    config_settings = _FISSION_SETTINGS,
+)
+
+def _enable_fission_impl(_settings, _attr):
+    return _FISSION_SETTINGS
+
+_enable_fission = transition(
+    implementation = _enable_fission_impl,
+    inputs = [],
+    outputs = _FISSION_SETTINGS.keys(),
+)
+
+def _fission_test_inputs_impl(ctx):
+    files = [binary[DefaultInfo].files_to_run.executable for binary in ctx.attr.binaries]
+    dwo_files = []
+    for binary in ctx.attr.binaries:
+        info = binary[DebugPackageInfo]
+
+        # Bazel 8 supports packing the trees, but exposes no loose-files field.
+        if hasattr(info, "dwo_files"):
+            dwo_files.append(info.dwo_files)
+    return [DefaultInfo(files = depset(files, transitive = dwo_files))]
+
+_fission_test_inputs = rule(
+    implementation = _fission_test_inputs_impl,
+    attrs = {
+        "binaries": attr.label_list(cfg = _enable_fission),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),
     },
 )
 
@@ -210,13 +272,10 @@ def _define_no_cc_toolchain():
         is_executable = True,
     )
 
-# Fission requires `-Zsplit-dwarf-out-dir` which is a nightly-only flag.
-# Even though these are analysis tests (which normally don't execute actions),
-# `bazel coverage` forces compilation of the `target_under_test`. To prevent
-# compilation failures on the stable channel during coverage runs, we restrict
-# Fission tests to the nightly channel.
-_FISSION_COMPATIBILITY = ["@platforms//os:linux"] + select({
-    "//rust/toolchain/channel:nightly": [],
+_LINUX = ["@platforms//os:linux"]
+
+_STABLE_LINUX = _LINUX + select({
+    "//rust/toolchain/channel:stable": [],
     "//conditions:default": ["@platforms//:incompatible"],
 })
 
@@ -230,14 +289,15 @@ def dwo_files_test_suite(name):
 
     rust_library(
         name = "dwo_impl_lib",
-        srcs = ["lib.rs"],
+        srcs = ["dwo_leaf.rs"],
         edition = "2018",
+        rustc_flags = ["-Ccodegen-units=4"],
         target_compatible_with = ["@platforms//os:linux"],
     )
 
     rust_library(
         name = "dwo_lib",
-        srcs = ["lib.rs"],
+        srcs = ["dwo_middle.rs"],
         edition = "2018",
         deps = [":dwo_impl_lib"],
         target_compatible_with = ["@platforms//os:linux"],
@@ -245,10 +305,38 @@ def dwo_files_test_suite(name):
 
     rust_binary(
         name = "dwo_main",
-        srcs = ["main.rs"],
+        srcs = ["dwo_main.rs"],
         edition = "2018",
         deps = [":dwo_lib"],
         target_compatible_with = ["@platforms//os:linux"],
+    )
+
+    rust_binary(
+        name = "dwo_same_name",
+        srcs = ["dwo_main.rs"],
+        crate_name = "dwo_main",
+        edition = "2018",
+        deps = [":dwo_lib"],
+        target_compatible_with = _LINUX,
+    )
+
+    _fission_test_inputs(
+        name = "dwo_execution_inputs",
+        binaries = [":dwo_main", ":dwo_same_name"],
+        target_compatible_with = _STABLE_LINUX,
+        testonly = True,
+    )
+    sh_test(
+        name = "dwo_execution_test",
+        srcs = ["dwo_execution_test.sh"],
+        args = ["$(rootpaths :dwo_execution_inputs)"],
+        data = [":dwo_execution_inputs"],
+        target_compatible_with = _STABLE_LINUX,
+    )
+    fission_metadata_test(
+        name = "fission_metadata_test",
+        target_under_test = ":dwo_impl_lib",
+        target_compatible_with = _STABLE_LINUX,
     )
 
     native.filegroup(
@@ -284,7 +372,7 @@ def dwo_files_test_suite(name):
     dwo_files_contents_test(
         name = "dwo_files_content_test",
         target_under_test = ":dwo_main",
-        target_compatible_with = _FISSION_COMPATIBILITY,
+        target_compatible_with = _LINUX,
     )
 
     dwo_files_no_contents_test(
@@ -320,6 +408,8 @@ def dwo_files_test_suite(name):
     native.test_suite(
         name = name,
         tests = [
+            ":dwo_execution_test",
+            ":fission_metadata_test",
             ":dwo_files_content_test",
             ":dwo_files_no_content_test",
             ":dwo_files_implicit_outputs_test",

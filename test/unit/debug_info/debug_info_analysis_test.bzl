@@ -137,6 +137,12 @@ def _define_ios_mock_toolchain():
             is_executable = True,
         )
 
+def _fission_dir(outputs):
+    for output in outputs:
+        if output.is_directory and output.basename.endswith("_fission"):
+            return output
+    return None
+
 def _fission_test_impl(ctx):
     env = analysistest.begin(ctx)
     target = analysistest.target_under_test(env)
@@ -148,20 +154,24 @@ def _fission_test_impl(ctx):
             break
     asserts.true(env, action != None, "Expected to find Rustc action")
 
-    assert_argv_contains(env, action, "--codegen=split-debuginfo=unpacked")
-    assert_argv_contains(env, action, "--codegen=debuginfo=full")
-    assert_argv_contains_prefix(env, action, "-Zsplit-dwarf-out-dir=")
+    if ctx.attr.stable:
+        asserts.equals(env, ["-Csplit-debuginfo=unpacked", "-Cdebuginfo=2", "-Cstrip=none"], action.argv[-3:])
+        assert_argv_contains_prefix_not(env, action, "-Zsplit-dwarf-out-dir=")
+    else:
+        assert_argv_contains(env, action, "--codegen=split-debuginfo=unpacked")
+        assert_argv_contains(env, action, "--codegen=debuginfo=full")
+        assert_argv_contains_prefix(env, action, "-Zsplit-dwarf-out-dir=")
 
     # Verify that the fission directory is in the action outputs.
     outputs = action.outputs.to_list()
-    fission_dir_prefix = target.label.name + "_fission"
-    found_fission_dir = False
-    for out in outputs:
-        if out.basename.startswith(fission_dir_prefix):
-            found_fission_dir = True
-            asserts.true(env, out.is_directory, "Expected fission output to be a directory")
-            break
-    asserts.true(env, found_fission_dir, "Expected to find fission directory in action outputs")
+    fission_dir = _fission_dir(outputs)
+    ordinary_outputs = target[DefaultInfo].files.to_list()
+    if ctx.attr.stable and fission_dir != None:
+        assert_argv_contains(env, action, "--out-dir=" + fission_dir.path)
+        for principal_output in ordinary_outputs:
+            assert_argv_contains(env, action, "--emit=link=" + principal_output.path)
+    asserts.true(env, fission_dir != None, "Expected a fission tree in Rustc outputs")
+    asserts.false(env, fission_dir in ordinary_outputs, "Fission tree leaked into DefaultInfo")
 
     # Verify CcInfo contains the debug_context with the dwo files (if CcInfo is provided).
     if CcInfo in target:
@@ -171,25 +181,16 @@ def _fission_test_impl(ctx):
         asserts.true(env, debug_context != None, "Expected _debug_context to be not None")
 
         dwo_files = debug_context.files.to_list()
-        asserts.equals(env, 1, len(dwo_files))
-        asserts.true(
-            env,
-            dwo_files[0].basename.startswith(fission_dir_prefix),
-            "Expected dwo file basename to start with %s, got %s" % (fission_dir_prefix, dwo_files[0].basename),
-        )
+        asserts.equals(env, [fission_dir], dwo_files)
 
         pic_dwo_files = debug_context.pic_files.to_list()
-        asserts.equals(env, 1, len(pic_dwo_files))
-        asserts.true(
-            env,
-            pic_dwo_files[0].basename.startswith(fission_dir_prefix),
-            "Expected pic dwo file basename to start with %s, got %s" % (fission_dir_prefix, pic_dwo_files[0].basename),
-        )
+        asserts.equals(env, [fission_dir], pic_dwo_files)
 
     return analysistest.end(env)
 
 fission_test = analysistest.make(
     _fission_test_impl,
+    attrs = {"stable": attr.bool()},
     config_settings = {
         "//command_line_option:features": ["per_object_debug_info"],
         "//command_line_option:fission": ["yes"],
@@ -211,11 +212,7 @@ def _no_fission_test_impl(ctx):
     assert_argv_contains_not(env, action, "--codegen=debuginfo=full")
     assert_argv_contains_prefix_not(env, action, "-Zsplit-dwarf-out-dir=")
 
-    # Verify no fission directory in outputs.
-    outputs = action.outputs.to_list()
-    fission_dir_name = target.label.name + "_fission"
-    for out in outputs:
-        asserts.true(env, out.basename != fission_dir_name, "Did not expect fission directory in outputs")
+    asserts.equals(env, None, _fission_dir(action.outputs.to_list()))
 
     # CcInfo's debug_context should not contain dwo files.
     if CcInfo in target:
@@ -233,18 +230,11 @@ no_fission_test = analysistest.make(
     },
 )
 
-# Fission requires `-Zsplit-dwarf-out-dir` which is a nightly-only flag.
-# Even though these are analysis tests (which normally don't execute actions),
-# `bazel coverage` forces compilation of the `target_under_test`. To prevent
-# compilation failures on the stable channel during coverage runs, we restrict
-# Fission tests to the nightly channel.
-_FISSION_COMPATIBILITY = ["@platforms//os:linux"] + select({
+_NIGHTLY_LINUX = ["@platforms//os:linux"] + select({
     "//rust/toolchain/channel:nightly": [],
     "//conditions:default": ["@platforms//:incompatible"],
 })
 
-# `-Zsplit-dwarf-out-dir` requires nightly. When testing split debug info,
-# `skip_fission_for_rust` skips fission on both nightly and non-nightly toolchains.
 skip_fission_test = analysistest.make(
     _no_fission_test_impl,
     config_settings = {
@@ -254,13 +244,13 @@ skip_fission_test = analysistest.make(
     },
 )
 
-def _not_nightly_fission_error_test_impl(ctx):
+def _stable_cc_common_link_error_test_impl(ctx):
     env = analysistest.begin(ctx)
-    asserts.expect_failure(env, "skip_fission_for_rust")
+    asserts.expect_failure(env, "Stable Rust fission does not support object-only emission with cc_common.link")
     return analysistest.end(env)
 
-not_nightly_fission_error_test = analysistest.make(
-    _not_nightly_fission_error_test_impl,
+stable_cc_common_link_error_test = analysistest.make(
+    _stable_cc_common_link_error_test_impl,
     expect_failure = True,
     config_settings = {
         "//command_line_option:features": ["per_object_debug_info"],
@@ -268,7 +258,7 @@ not_nightly_fission_error_test = analysistest.make(
     },
 )
 
-_NOT_NIGHTLY_COMPATIBILITY = ["@platforms//os:linux"] + select({
+_STABLE_OR_BETA_LINUX = ["@platforms//os:linux"] + select({
     "//rust/toolchain/channel:beta": [],
     "//rust/toolchain/channel:stable": [],
     "//conditions:default": ["@platforms//:incompatible"],
@@ -323,6 +313,7 @@ def debug_info_analysis_test_suite(name):
         name = "myrustbin",
         srcs = ["main.rs"],
         edition = "2018",
+        rustc_flags = ["-Cstrip=symbols"],
     )
 
     native.filegroup(
@@ -387,7 +378,7 @@ def debug_info_analysis_test_suite(name):
     fission_test(
         name = "lib_fission_test",
         target_under_test = ":mylib",
-        target_compatible_with = _FISSION_COMPATIBILITY,
+        target_compatible_with = _NIGHTLY_LINUX,
     )
     no_fission_test(
         name = "lib_no_fission_test",
@@ -396,23 +387,24 @@ def debug_info_analysis_test_suite(name):
     skip_fission_test(
         name = "lib_skip_fission_test",
         target_under_test = ":mylib",
-        target_compatible_with = _NOT_NIGHTLY_COMPATIBILITY,
+        target_compatible_with = _STABLE_OR_BETA_LINUX,
     )
     skip_fission_test(
         name = "lib_skip_fission_nightly_test",
         target_under_test = ":mylib",
-        target_compatible_with = _FISSION_COMPATIBILITY,
+        target_compatible_with = _NIGHTLY_LINUX,
     )
-    not_nightly_fission_error_test(
-        name = "lib_not_nightly_fission_error_test",
+    fission_test(
+        name = "lib_stable_fission_test",
+        stable = True,
         target_under_test = ":mylib",
-        target_compatible_with = _NOT_NIGHTLY_COMPATIBILITY,
+        target_compatible_with = _STABLE_OR_BETA_LINUX,
     )
 
     fission_test(
         name = "bin_fission_test",
         target_under_test = ":myrustbin",
-        target_compatible_with = _FISSION_COMPATIBILITY,
+        target_compatible_with = _NIGHTLY_LINUX,
     )
     no_fission_test(
         name = "bin_no_fission_test",
@@ -421,23 +413,24 @@ def debug_info_analysis_test_suite(name):
     skip_fission_test(
         name = "bin_skip_fission_test",
         target_under_test = ":myrustbin",
-        target_compatible_with = _NOT_NIGHTLY_COMPATIBILITY,
+        target_compatible_with = _STABLE_OR_BETA_LINUX,
     )
     skip_fission_test(
         name = "bin_skip_fission_nightly_test",
         target_under_test = ":myrustbin",
-        target_compatible_with = _FISSION_COMPATIBILITY,
+        target_compatible_with = _NIGHTLY_LINUX,
     )
-    not_nightly_fission_error_test(
-        name = "bin_not_nightly_fission_error_test",
+    fission_test(
+        name = "bin_stable_fission_test",
+        stable = True,
         target_under_test = ":myrustbin",
-        target_compatible_with = _NOT_NIGHTLY_COMPATIBILITY,
+        target_compatible_with = _STABLE_OR_BETA_LINUX,
     )
 
     fission_test(
         name = "test_fission_test",
         target_under_test = ":myrusttest",
-        target_compatible_with = _FISSION_COMPATIBILITY,
+        target_compatible_with = _NIGHTLY_LINUX,
     )
     no_fission_test(
         name = "test_no_fission_test",
@@ -446,22 +439,37 @@ def debug_info_analysis_test_suite(name):
     skip_fission_test(
         name = "test_skip_fission_test",
         target_under_test = ":myrusttest",
-        target_compatible_with = _NOT_NIGHTLY_COMPATIBILITY,
+        target_compatible_with = _STABLE_OR_BETA_LINUX,
     )
     skip_fission_test(
         name = "test_skip_fission_nightly_test",
         target_under_test = ":myrusttest",
-        target_compatible_with = _FISSION_COMPATIBILITY,
+        target_compatible_with = _NIGHTLY_LINUX,
     )
-    not_nightly_fission_error_test(
-        name = "test_not_nightly_fission_error_test",
+    fission_test(
+        name = "test_stable_fission_test",
+        stable = True,
         target_under_test = ":myrusttest",
-        target_compatible_with = _NOT_NIGHTLY_COMPATIBILITY,
+        target_compatible_with = _STABLE_OR_BETA_LINUX,
+    )
+
+    rust_binary(
+        name = "object_only",
+        srcs = ["main.rs"],
+        edition = "2018",
+        experimental_use_cc_common_link = 1,
+        tags = ["manual"],
+    )
+    stable_cc_common_link_error_test(
+        name = "stable_object_only_fission_test",
+        target_under_test = ":object_only",
+        target_compatible_with = _STABLE_OR_BETA_LINUX,
     )
 
     native.test_suite(
         name = name,
         tests = [
+            ":stable_object_only_fission_test",
             ":lib_dsym_test",
             ":lib_dsym_ios_test",
             ":bin_dsym_test",
@@ -470,17 +478,17 @@ def debug_info_analysis_test_suite(name):
             ":lib_no_fission_test",
             ":lib_skip_fission_test",
             ":lib_skip_fission_nightly_test",
-            ":lib_not_nightly_fission_error_test",
+            ":lib_stable_fission_test",
             ":bin_fission_test",
             ":bin_no_fission_test",
             ":bin_skip_fission_test",
             ":bin_skip_fission_nightly_test",
-            ":bin_not_nightly_fission_error_test",
+            ":bin_stable_fission_test",
             ":test_fission_test",
             ":test_no_fission_test",
             ":test_skip_fission_test",
             ":test_skip_fission_nightly_test",
-            ":test_not_nightly_fission_error_test",
+            ":test_stable_fission_test",
         ] + [
             ":lib_pdb_test_{}".format(compilation_mode)
             for compilation_mode in pdb_file_tests
