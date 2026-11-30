@@ -126,7 +126,7 @@ def rustdoc_compile_action(
         feature_configuration,
         "bin" if is_test and crate_info.type in ["lib", "rlib"] else crate_info.type,
         linkage = resolve_cc_runtime_linkage(ctx),
-        link_std_dylib = toolchain._link_std_dylib or getattr(ctx.attr, "link_std_dylib", False),
+        link_std_dylib = rust_toolchain._link_std_dylib or getattr(ctx.attr, "link_std_dylib", False),
     )
     runtime_libs = cc_runtime.libraries
 
