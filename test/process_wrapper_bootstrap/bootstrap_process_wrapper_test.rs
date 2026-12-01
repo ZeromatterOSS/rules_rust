@@ -24,6 +24,7 @@ fn test_substitutes_pwd() {
         .arg("--")
         .arg(probe)
         .arg("${pwd}/suffix")
+        .env("BOOTSTRAP_PROCESS_WRAPPER_PROBE_VALUE", "prefix=${pwd}")
         .output()
         .unwrap();
 
@@ -35,7 +36,7 @@ fn test_substitutes_pwd() {
     );
 
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.trim_end(), format!("{}/suffix", pwd));
+    assert_eq!(stdout.trim_end(), format!("{pwd}/suffix\nprefix={pwd}"));
 }
 
 #[test]

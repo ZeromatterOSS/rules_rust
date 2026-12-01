@@ -15,6 +15,7 @@
 """Rust rule implementations"""
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load("@rules_cc//cc:find_cc_toolchain.bzl", "use_cc_toolchain")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load(":cc_runtime.bzl", "CC_RUNTIME_LINKAGE_ATTRS")
 load(":common.bzl", "COMMON_PROVIDERS", "rust_common")
@@ -227,11 +228,12 @@ def _rust_library_common(ctx, crate_type):
     rust_metadata = None
     rustc_rmeta_output = None
     metadata_supports_pipelining = False
+    disable_pipelining = getattr(ctx.attr, "disable_pipelining", False)
     if can_build_metadata(
         toolchain,
         ctx,
         crate_type,
-        disable_pipelining = getattr(ctx.attr, "disable_pipelining", False),
+        disable_pipelining = disable_pipelining,
     ):
         rust_metadata = ctx.actions.declare_file(
             metadata_output_path(toolchain, rust_lib_name),
@@ -239,8 +241,8 @@ def _rust_library_common(ctx, crate_type):
         )
         rustc_rmeta_output = generate_output_diagnostics(ctx, toolchain, rust_metadata)
         metadata_supports_pipelining = (
-            can_use_metadata_for_pipelining(toolchain, crate_type) and
-            not getattr(ctx.attr, "disable_pipelining", False)
+            not disable_pipelining and
+            can_use_metadata_for_pipelining(toolchain, crate_type)
         )
 
     deps = transform_deps(deps)
@@ -345,6 +347,8 @@ def _rust_binary_impl(ctx):
             owner = ctx.label,
             cfgs = _collect_cfgs(ctx, toolchain, crate_root, ctx.attr.crate_type, crate_is_test = False),
         ),
+        stripped_binary = getattr(ctx.outputs, "stripped_binary", None),
+        dwp_file = getattr(ctx.outputs, "dwp_file", None),
     )
 
     providers.append(RunEnvironmentInfo(
@@ -606,7 +610,8 @@ def _maybe_wrap_sharded_test(ctx, providers, toolchain):
         if _is_default_info(provider):
             wrapped_providers.append(DefaultInfo(
                 files = provider.files,
-                runfiles = provider.default_runfiles.merge(ctx.runfiles(files = [test_binary])),
+                # In the runfiles too, so that a rule extending this one can find it.
+                runfiles = provider.default_runfiles.merge(ctx.runfiles(files = [test_binary, wrapper])),
                 executable = wrapper,
             ))
             replaced_default_info = True
@@ -1125,8 +1130,7 @@ rust_library = rule(
     fragments = ["cpp"],
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
     doc = dedent("""\
         Builds a Rust library crate.
 
@@ -1220,8 +1224,7 @@ rust_dylib_library = rule(
     fragments = ["cpp"],
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
     doc = dedent("""\
         Builds a shared library using the unstable Rust ABI.
 
@@ -1288,8 +1291,7 @@ rust_static_library = rule(
     cfg = _rust_static_library_transition,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
     provides = [
         CcInfo,
         rust_common.test_crate_info,
@@ -1334,8 +1336,7 @@ rust_cdylib_library = rule(
     cfg = _rust_shared_library_transition,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
     provides = [
         CcInfo,
         rust_common.test_crate_info,
@@ -1365,8 +1366,7 @@ rust_proc_macro = rule(
     fragments = ["cpp"],
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
     doc = dedent("""\
         Builds a Rust proc-macro crate.
     """),
@@ -1451,8 +1451,11 @@ rust_binary = rule(
     cfg = _rust_binary_transition,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
+    outputs = {
+        "dwp_file": "%{name}.dwp",
+        "stripped_binary": "%{name}.stripped",
+    },
     doc = dedent("""\
         Builds a Rust binary crate.
 
@@ -1540,6 +1543,10 @@ rust_binary = rule(
         On Windows, a PDB file containing debugging information is available under
         the key `pdb_file` in `OutputGroupInfo`. Similarly on macOS, a dSYM folder
         is available under the key `dsym_folder` in `OutputGroupInfo`.
+
+        Implicit `%{name}.stripped` and `%{name}.dwp` outputs and the
+        `DebugPackageInfo` provider are also declared, and require a configured C++
+        toolchain (`@rules_cc//cc:toolchain_type`).
 """),
 )
 
@@ -1587,8 +1594,7 @@ rust_binary_without_process_wrapper = rule(
     cfg = _bootstrap_process_wrapper_transition,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
 )
 
 def _rust_library_without_process_wrapper_impl(ctx):
@@ -1603,8 +1609,7 @@ rust_library_without_process_wrapper = rule(
     fragments = ["cpp"],
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
 )
 
 def _rust_static_library_without_process_wrapper_impl(ctx):
@@ -1618,8 +1623,7 @@ rust_static_library_without_process_wrapper = rule(
     fragments = ["cpp"],
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
     provides = [
         CcInfo,
         rust_common.test_crate_info,
@@ -1663,8 +1667,7 @@ rust_test_without_process_wrapper_test = rule(
     test = True,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
 )
 
 def _rust_test_transition_impl(settings, attr):
@@ -1697,8 +1700,7 @@ rust_test = rule(
     test = True,
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
     doc = dedent("""\
         Builds a Rust test crate.
 

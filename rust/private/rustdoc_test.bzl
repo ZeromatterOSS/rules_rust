@@ -14,11 +14,13 @@
 
 """Rules for performing `rustdoc --test` on Bazel built crates"""
 
+load("@rules_cc//cc:find_cc_toolchain.bzl", "use_cc_toolchain")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("//rust/private:cc_runtime.bzl", "CC_RUNTIME_LINKAGE_ATTRS")
 load("//rust/private:common.bzl", "rust_common")
 load("//rust/private:providers.bzl", "CrateInfo")
 load("//rust/private:rustdoc.bzl", "rustdoc_compile_action")
+load("//rust/private:rustdoc_toolchain.bzl", "find_rustdoc")
 load("//rust/private:utils.bzl", "dedent", "filter_deps", "find_toolchain", "transform_deps")
 
 def _rust_doc_test_impl(ctx):
@@ -32,6 +34,9 @@ def _rust_doc_test_impl(ctx):
     """
 
     toolchain = find_toolchain(ctx)
+    rustdoc_toolchain = find_rustdoc(ctx, toolchain)
+    if not rustdoc_toolchain:
+        fail("{}: no `rustdoc_toolchain` is registered for the current platform and the `rust_toolchain` has no `rust_doc`".format(ctx.label))
 
     crate = ctx.attr.crate[rust_common.crate_info]
 
@@ -80,7 +85,8 @@ def _rust_doc_test_impl(ctx):
 
     action = rustdoc_compile_action(
         ctx = ctx,
-        toolchain = toolchain,
+        rust_toolchain = toolchain,
+        rustdoc_toolchain = rustdoc_toolchain,
         crate_info = crate_info,
         rustdoc_flags = rustdoc_flags,
         is_test = True,
@@ -105,7 +111,7 @@ def _rust_doc_test_impl(ctx):
         env = action.env,
         outputs = [stdout_file, stderr_file, exit_code_file],
         toolchain = Label("//rust:toolchain_type"),
-        execution_requirements = {"supports-path-mapping": ""} if action.supports_path_mapping else None,
+        # execution_requirements = {"supports-path-mapping": ""} if action.supports_path_mapping else None,
     )
 
     ctx.actions.symlink(
@@ -181,8 +187,8 @@ rust_doc_test = rule(
     fragments = ["cpp"],
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+        config_common.toolchain_type(rust_common.rustdoc_toolchain_type, mandatory = False),
+    ] + use_cc_toolchain(mandatory = False),
     doc = dedent("""\
         Runs Rust documentation tests.
 

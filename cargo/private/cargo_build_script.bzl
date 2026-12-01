@@ -4,6 +4,7 @@ load("@apple_support//lib:apple_support.bzl", "apple_support")
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@rules_cc//cc:action_names.bzl", "ACTION_NAMES")
+load("@rules_cc//cc:find_cc_toolchain.bzl", "use_cc_toolchain")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("//cargo/private:cargo_toolchain.bzl", "cargo_version_mismatch", "find_cargo")
 load("//rust:defs.bzl", "rust_common")
@@ -531,7 +532,7 @@ def _cargo_build_script_impl(ctx):
     mismatch = cargo_version_mismatch(cargo.toolchain, toolchain)
     if mismatch:
         fail("{}: {}".format(ctx.label, mismatch))
-    toolchain_tools = [toolchain.all_files, cargo.files]
+    toolchain_tools = [toolchain.compile_files, cargo.files]
 
     env = {}
 
@@ -548,6 +549,10 @@ def _cargo_build_script_impl(ctx):
     if cargo.cargo:
         env["CARGO"] = "${pwd}/%s" % cargo.cargo.path
 
+    if toolchain.rust_doc:
+        env["RUSTDOC"] = "${pwd}/%s" % toolchain.rust_doc.path
+        toolchain_tools.append(depset([toolchain.rust_doc], transitive = [toolchain.rustdoc_runfiles]))
+
     env.update({
         "CARGO_CRATE_NAME": name_to_crate_name(pkg_name),
         "CARGO_MANIFEST_DIR": manifest_dir,
@@ -556,7 +561,6 @@ def _cargo_build_script_impl(ctx):
         "NUM_JOBS": "1",
         "OPT_LEVEL": compilation_mode_opt_level,
         "RUSTC": toolchain.rustc.path,
-        "RUSTDOC": toolchain.rust_doc.path,
         "TARGET": toolchain.target_json.path if toolchain.target_json else toolchain.target_flag_value,
         # OUT_DIR is set by the runner itself, rather than on the action.
     })
@@ -948,7 +952,7 @@ cargo_build_script = rule(
             """),
         ),
         "script": attr.label(
-            doc = "The binary script to run, generally a `rust_binary` target.",
+            doc = "The `rust_binary` build script target to run.",
             executable = True,
             mandatory = True,
             cfg = _cargo_build_script_cfg,
@@ -1036,10 +1040,9 @@ cargo_build_script = rule(
     },
     fragments = ["cpp"],
     toolchains = [
-        str(Label("//rust:toolchain_type")),
+        config_common.toolchain_type(rust_common.toolchain_type, mandatory = True),
         config_common.toolchain_type(rust_common.cargo_toolchain_type, mandatory = False),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+    ] + use_cc_toolchain(mandatory = False),
 )
 
 def _merge_env_dict(prefix_dict, suffix_dict):

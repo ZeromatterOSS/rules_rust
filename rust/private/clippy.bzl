@@ -15,6 +15,8 @@
 """A module defining clippy rules"""
 
 load("@bazel_skylib//lib:structs.bzl", "structs")
+load("@rules_cc//cc:find_cc_toolchain.bzl", "use_cc_toolchain")
+load("//rust/private:clippy_toolchain.bzl", "clippy_toolchain_from_driver", "find_clippy")
 load("//rust/private:common.bzl", "rust_common")
 load(
     "//rust/private:lint_test.bzl",
@@ -108,12 +110,32 @@ def get_clippy_ready_crate_info(target, aspect_ctx = None):
     else:
         return None
 
-def rust_clippy_action(ctx, clippy_executable, crate_info, config, output = None, success_marker = None, cap_at_warnings = False, extra_clippy_flags = [], error_format = None, clippy_diagnostics_file = None, captured_exit_code_file = None):
+def rust_clippy_action(
+        ctx,
+        clippy_executable = None,
+        crate_info = None,
+        config = None,
+        output = None,
+        success_marker = None,
+        cap_at_warnings = False,
+        extra_clippy_flags = [],
+        error_format = None,
+        clippy_diagnostics_file = None,
+        captured_exit_code_file = None,
+        rust_toolchain = None,
+        clippy_toolchain = None):
     """Run clippy with the specified parameters.
+
+    Clippy comes from `clippy_executable` when set, run from the `rust_toolchain`'s
+    sysroot as before `@rules_rust//rust/clippy:toolchain_type` existed. Otherwise
+    it comes from `clippy_toolchain`, and failing that from the toolchains the
+    caller resolved, through `find_clippy`. Callers which set neither must list
+    `config_common.toolchain_type(rust_common.clippy_toolchain_type, mandatory = False)`
+    in their `toolchains`.
 
     Args:
         ctx (ctx): The aspect's context object. This function should not read ctx.attr, but it might read ctx.rule.attr
-        clippy_executable (File): The clippy executable to run
+        clippy_executable (File, optional): Overrides the resolved Clippy driver.
         crate_info (CrateInfo): The source crate information
         config (File): The clippy configuration file. Reference: https://doc.rust-lang.org/clippy/configuration.html#configuring-clippy
         output (File): The output file for clippy stdout/stderr. If None, no output will be captured
@@ -123,11 +145,25 @@ def rust_clippy_action(ctx, clippy_executable, crate_info, config, output = None
         error_format (str): Which error format to use. Must be acceptable by rustc: https://doc.rust-lang.org/beta/rustc/command-line-arguments.html#--error-format-control-how-errors-are-produced
         clippy_diagnostics_file (File): File to output diagnostics to. If None, no diagnostics will be written
         captured_exit_code_file (File): File to write clippy's exit code to. If set, the process wrapper exits successfully even when clippy fails.
+        rust_toolchain (ToolchainInfo, optional): The compiler toolchain for the crate.
+        clippy_toolchain (ToolchainInfo, optional): The Clippy driver, sysroot and flags.
 
     Returns:
         None
     """
-    toolchain = find_toolchain(ctx)
+    for name, value in (("crate_info", crate_info), ("config", config)):
+        if value == None:
+            fail("rust_clippy_action: `{}` is required".format(name))
+
+    if rust_toolchain == None:
+        rust_toolchain = find_toolchain(ctx)
+    if clippy_executable:
+        clippy_toolchain = clippy_toolchain_from_driver(ctx, rust_toolchain, clippy_executable)
+    elif clippy_toolchain == None:
+        clippy_toolchain = find_clippy(ctx, rust_toolchain)
+        if not clippy_toolchain:
+            fail("{}: no `clippy_toolchain` is registered for the current platform and the `rust_toolchain` has no `clippy_driver`".format(ctx.label))
+
     cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
 
     dep_info, build_info, _ = collect_deps(
@@ -155,13 +191,15 @@ def rust_clippy_action(ctx, clippy_executable, crate_info, config, output = None
         ctx.rule.files,
         # Clippy doesn't need to invoke transitive linking, therefore doesn't need linkstamps.
         depset([]),
-        toolchain,
+        rust_toolchain,
         cc_toolchain,
         feature_configuration,
         crate_info,
         dep_info,
         build_info,
         lint_files,
+        sysroot_files = clippy_toolchain.all_files,
+        depend_on_metadata = True,
     )
 
     if clippy_diagnostics_file:
@@ -170,11 +208,14 @@ def rust_clippy_action(ctx, clippy_executable, crate_info, config, output = None
         crate_info = rust_common.create_crate_info(**crate_info_dict)
 
     args, env = construct_arguments(
+        depend_on_metadata = True,
         ctx = ctx,
         attr = ctx.rule.attr,
         file = ctx.file,
-        toolchain = toolchain,
-        tool_file = clippy_executable,
+        toolchain = rust_toolchain,
+        tool_file = clippy_toolchain.clippy_driver,
+        sysroot_anchor = clippy_toolchain.sysroot_anchor,
+        tool_flags = clippy_toolchain.extra_clippy_flags,
         cc_toolchain = cc_toolchain,
         feature_configuration = feature_configuration,
         crate_info = crate_info,
@@ -237,16 +278,16 @@ def rust_clippy_action(ctx, clippy_executable, crate_info, config, output = None
     compile_inputs = depset([config], transitive = [compile_inputs])
 
     ctx.actions.run(
-        executable = toolchain.process_wrapper,
+        executable = rust_toolchain.process_wrapper,
         inputs = compile_inputs,
         outputs = outputs + [x for x in [clippy_diagnostics_file] if x],
         env = env,
-        tools = [clippy_executable],
+        tools = [clippy_toolchain.clippy_driver],
         arguments = args.all,
         mnemonic = "Clippy",
-        progress_message = "Clippy %{label}",
+        progress_message = "Running Clippy on %{label}",
         toolchain = "@rules_rust//rust:toolchain_type",
-        execution_requirements = {"supports-path-mapping": ""} if args.supports_path_mapping else None,
+        # execution_requirements = {"supports-path-mapping": ""} if args.supports_path_mapping else None,
     )
 
 def _clippy_aspect_impl(target, ctx):
@@ -260,7 +301,10 @@ def _clippy_aspect_impl(target, ctx):
     if not crate_info:
         return [ClippyInfo(output = depset([]))]
 
-    toolchain = find_toolchain(ctx)
+    rust_toolchain = find_toolchain(ctx)
+    clippy_toolchain = find_clippy(ctx, rust_toolchain)
+    if not clippy_toolchain:
+        fail("{}: no `clippy_toolchain` is registered for the current platform and the `rust_toolchain` has no `clippy_driver`".format(ctx.label))
 
     # For remote execution purposes, the clippy_out file must be a sibling of crate_info.output
     # or rustc may fail to create intermediate output files because the directory does not exist.
@@ -291,7 +335,8 @@ def _clippy_aspect_impl(target, ctx):
     # Run clippy using the extracted function
     rust_clippy_action(
         ctx = ctx,
-        clippy_executable = toolchain.clippy_driver,
+        rust_toolchain = rust_toolchain,
+        clippy_toolchain = clippy_toolchain,
         crate_info = crate_info,
         config = getattr(ctx.rule.file, "clippy_config", None) or ctx.file._config,
         output = clippy_out,
@@ -367,8 +412,8 @@ rust_clippy_aspect = aspect(
     ],
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+        config_common.toolchain_type(rust_common.clippy_toolchain_type, mandatory = False),
+    ] + use_cc_toolchain(mandatory = False),
     implementation = _clippy_aspect_impl,
     doc = """\
 Executes the clippy checker on specified targets.

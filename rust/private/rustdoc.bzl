@@ -14,9 +14,11 @@
 
 """Rules for generating documentation with `rustdoc` for Bazel built crates"""
 
+load("@rules_cc//cc:find_cc_toolchain.bzl", "use_cc_toolchain")
 load("//rust/private:common.bzl", "rust_common")
 load("//rust/private:providers.bzl", "LintsInfo")
 load("//rust/private:rustc.bzl", "collect_deps", "collect_inputs", "construct_arguments", "get_cc_toolchain_runtime", "resolve_cc_runtime_linkage")
+load("//rust/private:rustdoc_toolchain.bzl", "find_rustdoc")
 load(
     "//rust/private:utils.bzl",
     "dedent",
@@ -67,7 +69,8 @@ def _rustdoc_crate_info(crate_info, output):
 
 def rustdoc_compile_action(
         ctx,
-        toolchain,
+        rust_toolchain,
+        rustdoc_toolchain,
         crate_info,
         lints_info = None,
         output = None,
@@ -77,7 +80,9 @@ def rustdoc_compile_action(
 
     Args:
         ctx (ctx): The rule's context object.
-        toolchain (rust_toolchain): The currently configured `rust_toolchain`.
+        rust_toolchain (ToolchainInfo): The `rust_toolchain` to compile against.
+        rustdoc_toolchain (ToolchainInfo): The `rustdoc_toolchain` to run, as returned by `find_rustdoc`: its
+            `rustdoc` runs with its `sysroot_anchor` as `--sysroot` and its `all_files` as inputs.
         crate_info (CrateInfo): The provider of the crate passed to a rustdoc rule.
         lints_info (LintsInfo, optional): The LintsInfo provider of the crate passed to the rustdoc rule.
         output (File, optional): An optional output a `rustdoc` action is intended to produce.
@@ -121,7 +126,7 @@ def rustdoc_compile_action(
         feature_configuration,
         "bin" if is_test and crate_info.type in ["lib", "rlib"] else crate_info.type,
         linkage = resolve_cc_runtime_linkage(ctx),
-        link_std_dylib = toolchain._link_std_dylib or getattr(ctx.attr, "link_std_dylib", False),
+        link_std_dylib = rust_toolchain._link_std_dylib or getattr(ctx.attr, "link_std_dylib", False),
     )
     runtime_libs = cc_runtime.libraries
 
@@ -130,17 +135,18 @@ def rustdoc_compile_action(
         file = ctx.file,
         files = ctx.files,
         linkstamps = depset([]),
-        toolchain = toolchain,
+        toolchain = rust_toolchain,
         cc_toolchain = cc_toolchain,
         feature_configuration = feature_configuration,
         crate_info = crate_info,
         dep_info = dep_info,
         build_info = build_info,
         lint_files = lint_files,
-        # If this is a rustdoc test, we need to depend on rlibs rather than .rmeta.
-        force_depend_on_objects = is_test,
+        # rustdoc links doctests against full dependency rlibs.
+        depend_on_metadata = False if is_test else None,
         include_link_flags = False,
         force_link_inputs = is_test,
+        sysroot_files = rustdoc_toolchain.all_files,
         runtime_libs = runtime_libs,
     )
 
@@ -154,8 +160,10 @@ def rustdoc_compile_action(
         ctx = ctx,
         attr = ctx.attr,
         file = ctx.file,
-        toolchain = toolchain,
-        tool_file = toolchain.rust_doc,
+        toolchain = rust_toolchain,
+        tool_file = rustdoc_toolchain.rustdoc,
+        sysroot_anchor = rustdoc_toolchain.sysroot_anchor,
+        tool_flags = rustdoc_toolchain.extra_rustdoc_flags,
         cc_toolchain = cc_toolchain,
         feature_configuration = feature_configuration,
         crate_info = rustdoc_crate_info,
@@ -171,7 +179,7 @@ def rustdoc_compile_action(
         remap_path_prefix = None,
         add_flags_for_binary = True,
         include_link_flags = is_test,
-        force_depend_on_objects = is_test,
+        depend_on_metadata = False if is_test else None,
         skip_expanding_rustc_env = True,
         runtime_libs = runtime_libs,
         cc_runtime_is_dynamic = cc_runtime.is_dynamic,
@@ -181,23 +189,22 @@ def rustdoc_compile_action(
     all_inputs = depset([crate_info.output], transitive = [compile_inputs, depset(html_input_files)])
 
     return struct(
-        executable = toolchain.process_wrapper,
+        executable = rust_toolchain.process_wrapper,
         inputs = all_inputs,
         env = env,
         arguments = args.all,
         process_wrapper_flags = args.process_wrapper_flags,
         supports_path_mapping = args.supports_path_mapping,
-        tools = [toolchain.rust_doc],
+        tools = [rustdoc_toolchain.rustdoc],
     )
 
-def _zip_action(ctx, input_dir, output_zip, crate_label):
+def _zip_action(ctx, input_dir, output_zip):
     """Creates an archive of the generated documentation from `rustdoc`
 
     Args:
         ctx (ctx): The `rust_doc` rule's context object
         input_dir (File): A directory containing the outputs from rustdoc
         output_zip (File): The location of the output archive containing generated documentation
-        crate_label (Label): The label of the crate docs are being generated for.
     """
     args = ctx.actions.args()
     args.add(ctx.executable._zipper)
@@ -210,7 +217,7 @@ def _zip_action(ctx, input_dir, output_zip, crate_label):
         outputs = [output_zip],
         arguments = [args],
         mnemonic = "RustdocZip",
-        progress_message = "Creating RustdocZip for {}".format(crate_label),
+        progress_message = "Creating RustdocZip for %{label}",
         tools = [ctx.executable._zipper],
     )
 
@@ -257,9 +264,15 @@ def _rust_doc_impl(ctx):
 
     rustdoc_flags.add_all(ctx.attr.rustdoc_flags)
 
+    rust_toolchain = find_toolchain(ctx)
+    rustdoc_toolchain = find_rustdoc(ctx, rust_toolchain)
+    if not rustdoc_toolchain:
+        fail("{}: no `rustdoc_toolchain` is registered for the current platform and the `rust_toolchain` has no `rust_doc`".format(ctx.label))
+
     action = rustdoc_compile_action(
         ctx = ctx,
-        toolchain = find_toolchain(ctx),
+        rust_toolchain = rust_toolchain,
+        rustdoc_toolchain = rustdoc_toolchain,
         crate_info = crate_info,
         lints_info = lints_info,
         output = output_dir,
@@ -268,7 +281,7 @@ def _rust_doc_impl(ctx):
 
     ctx.actions.run(
         mnemonic = "Rustdoc",
-        progress_message = "Generating Rustdoc for {}".format(crate.label),
+        progress_message = "Generating Rustdoc for %{label}",
         outputs = [output_dir],
         executable = action.executable,
         inputs = action.inputs,
@@ -276,11 +289,11 @@ def _rust_doc_impl(ctx):
         arguments = action.arguments,
         tools = action.tools,
         toolchain = Label("//rust:toolchain_type"),
-        execution_requirements = {"supports-path-mapping": ""} if action.supports_path_mapping else None,
+        # execution_requirements = {"supports-path-mapping": ""} if action.supports_path_mapping else None,
     )
 
     # This rule does nothing without a single-file output, though the directory should've sufficed.
-    _zip_action(ctx, output_dir, ctx.outputs.rust_doc_zip, crate.label)
+    _zip_action(ctx, output_dir, ctx.outputs.rust_doc_zip)
 
     return [
         DefaultInfo(
@@ -400,6 +413,6 @@ rust_doc = rule(
     },
     toolchains = [
         str(Label("//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+        config_common.toolchain_type(rust_common.rustdoc_toolchain_type, mandatory = False),
+    ] + use_cc_toolchain(mandatory = False),
 )
