@@ -1221,7 +1221,6 @@ def construct_arguments(
         cc_runtime_is_dynamic = False,
         linker_plugin_lto = False,
         bin_link_flags = None,
-        stable_fission = False,
         dwo_out_dir = None):
     """Builds an Args object containing common rustc flags
 
@@ -1305,7 +1304,6 @@ def construct_arguments(
         linker_plugin_lto (bool): Whether to pass `-Clinker-plugin-lto` instead
             of the `//rust/settings:lto` flags.
         bin_link_flags (File, optional): Binary-scoped build-script arguments, selected by `cargo_bin_name`.
-        stable_fission (bool): Use matching split-DWARF flags for the full and metadata actions.
         dwo_out_dir (File, optional): Full-action output directory for loose DWARF files.
 
     Returns:
@@ -1508,9 +1506,7 @@ def construct_arguments(
         rustc_flags.add(output_hash, format = "--codegen=metadata=-%s")
         rustc_flags.add(output_hash, format = "--codegen=extra-filename=-%s")
 
-    if dwo_out_dir:
-        rustc_flags.add_all([dwo_out_dir], format_each = "--out-dir=%s", expand_directories = False)
-    elif output_dir:
+    if output_dir:
         # Emit `--out-dir=<place-to-put-outputs>`. Semantics depend on whether
         # `crate_info.output` is a file (rustc: rlib/binary) or a directory
         # (rustdoc: HTML tree):
@@ -1518,12 +1514,12 @@ def construct_arguments(
         #     the file there.
         #   - Directory output -> the directory path itself (`.path`); rustdoc
         #     writes its HTML tree into it.
-        # Routing through `add_all([crate_info.output], map_each=...)` lets Bazel
+        # Passing the File through `add_all(..., map_each=...)` lets Bazel
         # path mapping (`--experimental_output_paths=strip`) rewrite the value
         # at execution time. `expand_directories = False` so directory-typed
         # outputs pass through as a single argv entry.
         rustc_flags.add_all(
-            [crate_info.output],
+            [dwo_out_dir or crate_info.output],
             map_each = _get_out_dir_path,
             format_each = "--out-dir=%s",
             expand_directories = False,
@@ -1908,14 +1904,6 @@ def construct_arguments(
     all_args = [process_wrapper_flags, rustc_path, rustc_flags]
     if rust_flags_args != None:
         all_args.append(rust_flags_args)
-
-    if stable_fission:
-        # The full and metadata actions must hash the same debug options.
-        # Put these flags after toolchain, target, and caller-supplied flags.
-        fission_flags = rustc_flags if rust_flags_args == None else ctx.actions.args()
-        fission_flags.add_all(["-Csplit-debuginfo=unpacked", "-Cdebuginfo=2", "-Cstrip=none"])
-        if rust_flags_args != None:
-            all_args.append(fission_flags)
 
     # Path mapping must be disabled whenever any input string carries a
     # `$(location ...)` / `$(execpath ...)` macro: location expansion
@@ -2323,22 +2311,32 @@ def rustc_compile(
             "To skip fission for Rust objects and suppress this error, set `--@rules_rust//rust/settings:skip_fission_for_rust`.",
         )
 
-    dwo_outputs = None
-    stable_fission = False
-    if not rust_toolchain._skip_fission_for_rust and _should_create_per_object_debug_info(feature_configuration, ctx.fragments.cpp):
-        stable_fission = rust_toolchain.channel != "nightly" and rust_toolchain.target_os == "linux"
-        if stable_fission and use_cc_common_link:
-            fail(
-                "{}: Stable Rust fission does not support object-only emission with cc_common.link. ".format(ctx.label) +
-                "Use rustc linking, a nightly toolchain, or --@rules_rust//rust/settings:skip_fission_for_rust.",
-            )
-        if not stable_fission and rust_toolchain.channel != "nightly":
+    use_split_debuginfo = False
+    if _should_create_per_object_debug_info(feature_configuration, ctx.fragments.cpp):
+        if rust_toolchain._skip_fission_for_rust:
+            use_split_debuginfo = False
+        elif rust_toolchain.channel == "nightly" or rust_toolchain.target_os == "linux":
+            use_split_debuginfo = True
+        else:
             fail(
                 "Split debug info (fission) was requested, but `-Zsplit-dwarf-out-dir` requires a nightly Rust toolchain " +
                 "(current toolchain channel is \"{}\"). ".format(rust_toolchain.channel) +
                 "To skip fission for Rust objects and suppress this error, set `--@rules_rust//rust/settings:skip_fission_for_rust`.",
             )
-        dwo_outputs = ctx.actions.declare_directory(crate_info.output.basename + "_fission", sibling = crate_info.output)
+
+    stable_fission = use_split_debuginfo and rust_toolchain.channel != "nightly"
+    if stable_fission and use_cc_common_link:
+        fail(
+            "{}: Stable Rust fission does not support object-only emission with cc_common.link. ".format(ctx.label) +
+            "Use rustc linking, a nightly toolchain, or --@rules_rust//rust/settings:skip_fission_for_rust.",
+        )
+
+    dwo_outputs = None
+    if use_split_debuginfo:
+        fission_directory = (crate_info.output.basename if stable_fission else crate_info.name) + "_fission"
+        if output_hash and not stable_fission:
+            fission_directory = fission_directory + "-" + output_hash
+        dwo_outputs = ctx.actions.declare_directory(fission_directory, sibling = crate_info.output)
         if not stable_fission:
             rust_flags = rust_flags + [
                 "--codegen=split-debuginfo=unpacked",
@@ -2406,7 +2404,6 @@ def rustc_compile(
         runtime_libs = runtime_libs,
         cc_runtime_is_dynamic = cc_runtime.is_dynamic,
         linker_plugin_lto = distributed_thin_lto,
-        stable_fission = stable_fission,
         dwo_out_dir = dwo_outputs if stable_fission else None,
     )
 
@@ -2442,8 +2439,15 @@ def rustc_compile(
             runtime_libs = runtime_libs,
             cc_runtime_is_dynamic = cc_runtime.is_dynamic,
             linker_plugin_lto = distributed_thin_lto,
-            stable_fission = stable_fission,
         )
+
+    if stable_fission:
+        # Override the target's debug flags and keep the crate hash consistent
+        # between full and metadata compilation.
+        fission_flags = ["-Csplit-debuginfo=unpacked", "-Cdebuginfo=2", "-Cstrip=none"]
+        args.rustc_flags.add_all(fission_flags)
+        if args_metadata:
+            args_metadata.rustc_flags.add_all(fission_flags)
 
     env = dict(ctx.configuration.default_shell_env)
 

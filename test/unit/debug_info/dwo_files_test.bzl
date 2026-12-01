@@ -291,7 +291,10 @@ def dwo_files_test_suite(name):
         name = "dwo_impl_lib",
         srcs = ["dwo_leaf.rs"],
         edition = "2018",
-        rustc_flags = ["-Ccodegen-units=4"],
+        rustc_flags = ["-Ccodegen-units=4"] + select({
+            "//rust/toolchain/channel:stable": ["-Cdebuginfo=0", "-Cstrip=symbols"],
+            "//conditions:default": [],
+        }),
         target_compatible_with = ["@platforms//os:linux"],
     )
 
