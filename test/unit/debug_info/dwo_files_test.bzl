@@ -2,12 +2,14 @@
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 load("@rules_cc//cc:find_cc_toolchain.bzl", "CC_TOOLCHAIN_ATTRS")
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
+load("@rules_cc//cc/common:cc_helper.bzl", "cc_helper")
+load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("@rules_cc//cc/common:debug_package_info.bzl", "DebugPackageInfo")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//rust:defs.bzl", "rust_binary", "rust_library")
+load("//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_static_library")
 load("//rust:toolchain.bzl", "rust_stdlib_filegroup", "rust_toolchain")
 load("//test/unit:common.bzl", "assert_argv_contains", "assert_argv_contains_prefix_not")
 
@@ -117,6 +119,29 @@ _FISSION_SETTINGS = {
 dwo_files_contents_test = analysistest.make(
     _dwo_files_contents,
     attrs = CC_TOOLCHAIN_ATTRS,
+    config_settings = _FISSION_SETTINGS,
+)
+
+def _bundled_dwo_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+    if DebugPackageInfo in target:
+        info = target[DebugPackageInfo]
+        if hasattr(info, "dwo_files"):
+            files = info.dwo_files.to_list()
+        else:
+            files = [f for a in analysistest.target_actions(env) if a.mnemonic == "CcGenerateDwp" for f in a.inputs.to_list()]
+    else:
+        debug = cc_helper.merge_cc_debug_contexts(cc_common.create_compilation_outputs(), [target[CcInfo]])
+        files = debug.pic_files.to_list()
+        asserts.equals(env, files, debug.files.to_list())
+
+    # The ABI library, its direct dependency and the leaf crate each own a tree.
+    asserts.equals(env, 3, len([f for f in files if f.is_directory and "_fission" in f.basename]))
+    return analysistest.end(env)
+
+_bundled_dwo_test = analysistest.make(
+    _bundled_dwo_test_impl,
     config_settings = _FISSION_SETTINGS,
 )
 
@@ -303,6 +328,27 @@ def dwo_files_test_suite(name):
         target_compatible_with = ["@platforms//os:linux"],
     )
 
+    for library, rule in [("dwo_static", rust_static_library), ("dwo_shared", rust_shared_library)]:
+        rule(
+            name = library,
+            srcs = ["dwo_ffi.rs"],
+            edition = "2018",
+            deps = [":dwo_lib"],
+            target_compatible_with = _LINUX,
+        )
+    cc_binary(
+        name = "dwo_native.so",
+        linkshared = True,
+        deps = [":dwo_static"],
+        target_compatible_with = _LINUX,
+    )
+    for target in ["dwo_static", "dwo_shared", "dwo_native.so"]:
+        _bundled_dwo_test(
+            name = target + "_test",
+            target_under_test = ":" + target,
+            target_compatible_with = _LINUX,
+        )
+
     rust_binary(
         name = "dwo_main",
         srcs = ["dwo_main.rs"],
@@ -408,6 +454,9 @@ def dwo_files_test_suite(name):
     native.test_suite(
         name = name,
         tests = [
+            ":dwo_static_test",
+            ":dwo_shared_test",
+            ":dwo_native.so_test",
             ":dwo_execution_test",
             ":fission_metadata_test",
             ":dwo_files_content_test",

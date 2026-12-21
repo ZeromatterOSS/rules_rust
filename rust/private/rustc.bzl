@@ -2648,7 +2648,6 @@ def rustc_compile(
         cco_args["dwo_objects"] = depset([dwo_outputs])
         cco_args["pic_dwo_objects"] = depset([dwo_outputs])
     compilation_outputs = cc_common.create_compilation_outputs(**cco_args)
-    debug_context = cc_helper.merge_cc_debug_contexts(compilation_outputs, [])
     linking_outputs = None
     dependency_cc_infos = None
     if use_cc_common_link:
@@ -2946,7 +2945,7 @@ def rustc_compile(
         feature_configuration,
         interface_library,
         use_pic,
-        debug_context = debug_context,
+        compilation_outputs = compilation_outputs,
         lto_object = output_o if distributed_thin_lto else None,
     )
 
@@ -3299,7 +3298,7 @@ def establish_cc_info(
         feature_configuration,
         interface_library,
         use_pic,
-        debug_context = None,
+        compilation_outputs = None,
         lto_object = None):
     """If the produced crate is suitable yield a CcInfo to allow for interop with cc rules
 
@@ -3312,7 +3311,7 @@ def establish_cc_info(
         feature_configuration (FeatureConfiguration): Feature configuration to be queried.
         interface_library (File): Optional interface library for cdylib crates on Windows.
         use_pic: (boolean): Whether the build should use PIC.
-        debug_context (CcDebugContextInfo): The current debug context.
+        compilation_outputs (CcCompilationOutputs): The current crate's compilation outputs.
         lto_object (File): Optional full LLVM bitcode object for distributed ThinLTO.
 
     Returns:
@@ -3416,13 +3415,8 @@ def establish_cc_info(
         linker_inputs = depset([link_input]),
     )
 
-    cc_infos = [
-        CcInfo(
-            linking_context = linking_context,
-            debug_context = debug_context,
-        ),
-        toolchain.stdlib_linkflags,
-    ]
+    cc_infos = []
+    bundled_deps = []
 
     # Flattening is okay since crate_info.deps only records direct deps.
     for dep in crate_info.deps.to_list():
@@ -3430,15 +3424,16 @@ def establish_cc_info(
             # Static dependencies are bundled into both crate types. Shared libraries
             # remain final-link dependencies, as do a staticlib's user link flags.
             if crate_info.type in ["cdylib", "staticlib"]:
+                # The archive contains the objects, but their DWOs remain separate.
+                bundled_deps.append(dep_cc_info)
                 nonstatic_linker_inputs = _collect_nonstatic_linker_inputs(
                     dep_cc_info,
                     include_final_link_requirements = crate_info.type == "staticlib",
                 )
                 if nonstatic_linker_inputs:
-                    linking_context = cc_common.create_linking_context(
+                    cc_infos.append(CcInfo(linking_context = cc_common.create_linking_context(
                         linker_inputs = depset(nonstatic_linker_inputs),
-                    )
-                    cc_infos.append(CcInfo(linking_context = linking_context))
+                    )))
             else:
                 cc_infos.append(dep_cc_info)
 
@@ -3449,7 +3444,9 @@ def establish_cc_info(
             # TODO: if we already have an rlib in our deps, we could skip this
             cc_infos.append(libstd_and_allocator_cc_info)
 
-    providers = [cc_common.merge_cc_infos(cc_infos = cc_infos)]
+    debug_context = cc_helper.merge_cc_debug_contexts(compilation_outputs, bundled_deps) if compilation_outputs else None
+    direct = CcInfo(linking_context = linking_context, debug_context = debug_context)
+    providers = [cc_common.merge_cc_infos(cc_infos = [direct, toolchain.stdlib_linkflags] + cc_infos)]
     if crate_info.type in ("staticlib", "rlib", "lib"):
         providers.append(AllocatorLibrariesImplInfo(library_to_link = library_to_link))
     return providers
