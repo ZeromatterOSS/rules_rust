@@ -32,6 +32,19 @@ directly to the crate types Cargo produces.
   `rust_library`/`rust_binary` (via `crate = ...`) to run its inline `#[test]`s,
   or compile a standalone test binary from its own `srcs`.
 
+## Split DWARF
+
+With `--fission` enabled for the compilation mode and a C++ toolchain supporting
+per-object debug info, Rust emits loose `.dwo` files. Linux targets support
+stable and beta Rust when rustc performs the link. Other targets and object-only
+compilation with `cc_common.link` require nightly Rust.
+
+Fission defaults to full, unpacked debug info without stripping. Explicit
+target `rustc_flags` take precedence on all channels. Stripping the linked
+artifact removes the references a debugger needs to find the loose files.
+Use `--@rules_rust//rust/settings:skip_fission_for_rust` to opt out for Rust
+while retaining C++ Fission.
+
 ## C++ runtime linkage
 
 `cc_runtime_linkage` selects the C++ toolchain runtime for binaries, tests,

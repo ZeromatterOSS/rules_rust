@@ -582,7 +582,7 @@ def zself_profile_events(name = "zself_profile_events"):
     )
 
 def skip_fission_for_rust():
-    """A flag to skip split debug info (Fission) for Rust objects when using a non-nightly toolchain.
+    """Disable split debug info (Fission) for Rust objects on any toolchain.
     """
     bool_flag(
         name = "skip_fission_for_rust",
